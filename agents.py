@@ -121,42 +121,43 @@ class RandomAgent(LearningAgent):
 # ---------------------------------------------------------------------------
 # Your planner (Part II)
 # ---------------------------------------------------------------------------
+
+
 class BestPlan:
+    """Task 5: the best plan, computed backwards from the last hour of the day.
+
+    solve(bay) fills self.value and self.policy, two numpy arrays of shape
+    (HOURS, SIZE, SIZE): for every state (hour, x, y), the best expected catch
+    from that state to the end of the day, and the action that achieves it.
+
+    bay.model(state, action) returns (next_state, reward, done). When done is
+    True, the day is over after this action: nothing more can be caught, and
+    next_state (hour 12) is not in the arrays.
+    """
+
     def __init__(self):
         self.value = np.zeros((HOURS, SIZE, SIZE))
         self.policy = np.zeros((HOURS, SIZE, SIZE), dtype=int)
 
+    # One backward pass over the hours fills both arrays. Sorting bay.states()
+    # in reverse visits hour 11 first and hour 0 last, so the value of the next
+    # hour is always known. Both arrays are cleared first, to allow a second bay.
     def solve(self, bay):
         self.value.fill(0.0)
         self.policy.fill(0)
-
-        for t in range(HOURS - 1, -1, -1):
-            for x in range(SIZE):
-                for y in range(SIZE):
-                    state = (t, x, y)
-                    action_values = []
-
-                    for action in range(N_ACTIONS):
-                        next_state, reward, done = bay.model(state, action)
-
-                        if done:
-                            total_value = reward
-                        else:
-                            nt, nx, ny = next_state
-                            total_value = reward + self.value[nt, nx, ny]
-
-                        action_values.append(total_value)
-
-                    best_action = int(np.argmax(action_values))
-                    self.value[t, x, y] = action_values[best_action]
-                    self.policy[t, x, y] = best_action
-
-        return self.value[0, bay.harbor[0], bay.harbor[1]]
+        for t, x, y in sorted(bay.states(), reverse=True):
+            returns = np.empty(N_ACTIONS)
+            for a in range(N_ACTIONS):
+                (nt, nx, ny), reward, done = bay.model((t, x, y), a)
+                returns[a] = reward if done else reward + self.value[nt, nx, ny]
+            best = int(np.argmax(returns))
+            self.policy[t, x, y] = best
+            self.value[t, x, y] = returns[best]
 
     def act(self, state):
+        """Best action for state (hour, x, y)."""
         t, x, y = state
         return int(self.policy[t, x, y])
-
 
 
 # ---------------------------------------------------------------------------
@@ -164,127 +165,81 @@ class BestPlan:
 # ---------------------------------------------------------------------------
 
 
-
 class QLearningAgent(LearningAgent):
-    """Task 8: Q-learning agent using epsilon-greedy exploration."""
+    """Task 8: Q-learning.
 
-    def __init__(
-        self,
-        alpha=0.1,
-        epsilon=0.1,
-        gamma=1.0,
-        seed=None,
-        initial_value=0.0
-    ):
+    Note: np.argmax returns the first of several equal values. When actions
+    are tied (for instance, a table full of zeros), it always picks action 0.
+
+    Note: without discount (gamma = 1), Q(state, action) estimates the catch
+    from that state until night, not the catch of a single hour.
+
+    Memory: q, one estimate per state and action, of shape
+    (HOURS, SIZE, SIZE, N_ACTIONS). Nothing else, and never the model.
+
+    Choice: epsilon-greedy. A uniformly random action with probability epsilon,
+    otherwise the best action known for this state, ties broken at random.
+
+    Parameters
+    ----------
+    alpha : float in (0, 1]
+        Step size: the share of the gap between target and estimate taken each
+        hour.
+    epsilon : float in [0, 1]
+        Probability of exploring instead of taking the best known action.
+    q0 : float
+        Value every entry starts at, in kg.
+    decay : float or None
+        None keeps epsilon fixed. A number d shrinks it over the days, as
+        epsilon / (1 + day / d).
+    """
+
+    # Every entry starts at q0, which is what makes an untried action look
+    # better than a tried one. super().__init__ sets gamma, self.rng and
+    # self.day, the count of days already sailed.
+    def __init__(self, alpha=0.1, epsilon=0.1, q0=50.0, gamma=1.0, seed=None, decay=None):
         super().__init__(gamma=gamma, seed=seed)
-
         self.alpha = alpha
         self.epsilon = epsilon
+        self.decay = decay
+        self.q = np.full((HOURS, SIZE, SIZE, N_ACTIONS), float(q0))
 
-        # Q-table: hour, x-position, y-position, action
-        self.q = np.full(
-            (HOURS, SIZE, SIZE, N_ACTIONS),
-            initial_value,
-            dtype=float
-        )
-
+    # Explore with probability epsilon, otherwise take the best action learned
+    # so far. With decay set, epsilon shrinks as the days pass, which is the
+    # schedule of Task 12.
     def choose(self, state):
-        """Choose using decaying epsilon-greedy exploration."""
-
-        epsilon_now = self.epsilon / (1 + self.day / 1000)
-
-        if self.rng.random() < epsilon_now:
+        epsilon = self.epsilon
+        if self.decay is not None:
+            epsilon /= 1 + self.day / self.decay
+        if self.rng.random() < epsilon:
             return int(self.rng.integers(N_ACTIONS))
-
         return self.greedy(state)
 
+    # One Q-learning step on the single entry for the state and action taken.
+    # done means the day ended with this action, so next_state has no value.
     def update(self, state, action, reward, next_state, next_action, done):
-        """Update the Q-value using the Q-learning rule."""
         t, x, y = state
+        target = reward if done else reward + self.gamma * self.q[next_state].max()
+        self.q[t, x, y, action] += self.alpha * (target - self.q[t, x, y, action])
 
-        if done:
-            target = reward
-        else:
-            nt, nx, ny = next_state
-            target = reward + self.gamma * np.max(
-                self.q[nt, nx, ny]
-            )
-
-        self.q[t, x, y, action] += self.alpha * (
-            target - self.q[t, x, y, action]
-        )
-
+    # Best action for a state, with ties broken at random: np.argmax would
+    # return action 0, north, for every state the agent has not touched yet.
     def greedy(self, state):
-        """Choose the best learned action without exploration."""
-        t, x, y = state
-        values = self.q[t, x, y]
-
-        # Random tie-breaking avoids always choosing action 0.
-        best_actions = np.flatnonzero(values == np.max(values))
-        return int(self.rng.choice(best_actions))
+        values = self.q[state]
+        return int(self.rng.choice(np.flatnonzero(values == values.max())))
 
 
+class SARSAAgent(QLearningAgent):
+    """Tasks 11 and 12: SARSA.
 
-# Tasks 11 and 12 (optional): add your SARSA agent below, as a subclass of LearningAgent
+    Only the target of the update differs from QLearningAgent: the table, the
+    epsilon-greedy choice and the parameters are inherited unchanged.
+    """
 
-class SARSAAgent(LearningAgent):
-    """Part IV: SARSA agent using epsilon-greedy exploration."""
-
-    def __init__(
-        self,
-        alpha=0.1,
-        epsilon=0.1,
-        gamma=1.0,
-        seed=None,
-        initial_value=50.0
-    ):
-        super().__init__(gamma=gamma, seed=seed)
-
-        self.alpha = alpha
-        self.epsilon = epsilon
-
-        # Q-table: hour, x-position, y-position, action
-        self.q = np.full(
-            (HOURS, SIZE, SIZE, N_ACTIONS),
-            initial_value,
-            dtype=float
-        )
-
-    def choose(self, state):
-        """Choose using decaying epsilon-greedy exploration."""
-
-        epsilon_now = self.epsilon / (1 + self.day / 1000)
-
-        if self.rng.random() < epsilon_now:
-            return int(self.rng.integers(N_ACTIONS))
-
-        return self.greedy(state)
-
+    # One SARSA step. The target uses next_action, the action already chosen
+    # for the next hour, where Q-learning takes the best one. done means the
+    # day ended here, so the target is the reward alone.
     def update(self, state, action, reward, next_state, next_action, done):
-        """Update using the SARSA learning rule."""
         t, x, y = state
-
-        if done:
-            target = reward
-        else:
-            nt, nx, ny = next_state
-            target = reward + self.gamma * self.q[
-                nt, nx, ny, next_action
-            ]
-
-        self.q[t, x, y, action] += self.alpha * (
-            target - self.q[t, x, y, action]
-        )
-
-    def greedy(self, state):
-        """Choose the best learned action without exploration."""
-        t, x, y = state
-        values = self.q[t, x, y]
-
-        best_actions = np.flatnonzero(values == np.max(values))
-        return int(self.rng.choice(best_actions))
-
-
-
-
-# (or of your QLearningAgent, if you want to reuse its code).
+        target = reward if done else reward + self.gamma * self.q[next_state][next_action]
+        self.q[t, x, y, action] += self.alpha * (target - self.q[t, x, y, action])
